@@ -16,7 +16,5 @@ dependencies = []
 yt-dlp-gui = "ytdlp_gui.app:main"
 
 [tool.setuptools]
-package-dir = {"" = "src"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
+package-dir = {ytdlp_gui = "src/ytdlp_gui"}
+packages = ["ytdlp_gui"]

@@ -12,7 +12,8 @@ sha256sums=('SKIP')
 
 package() {
   install -d "$pkgdir/usr/share/yt-dlp-gui"
-  cp -r "$startdir/src" "$pkgdir/usr/share/yt-dlp-gui/src"
+  install -d "$pkgdir/usr/share/yt-dlp-gui/python/ytdlp_gui"
+  cp -r "$startdir/src/ytdlp_gui/." "$pkgdir/usr/share/yt-dlp-gui/python/ytdlp_gui/"
   cp -r "$startdir/assets" "$pkgdir/usr/share/yt-dlp-gui/assets"
   install -Dm755 "$srcdir/yt-dlp" "$pkgdir/usr/share/yt-dlp-gui/bin/yt-dlp"
 

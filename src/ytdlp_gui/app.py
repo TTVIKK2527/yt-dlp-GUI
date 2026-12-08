@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 import traceback
 import urllib.error
@@ -94,7 +95,13 @@ ICON_CANDIDATES = [
     Path(__file__).resolve().parents[2] / "assets" / "yt-dlp.ico",
 ]
 
+USER_YTDLP = (
+    Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    / "yt-dlp-gui" / "bin" / "yt-dlp"
+)
+
 YTDLP_CANDIDATES = [
+    USER_YTDLP,
     Path("/usr/share/yt-dlp-gui/bin/yt-dlp"),
     Path(__file__).resolve().parents[2] / "bin" / "yt-dlp",
 ]
@@ -171,7 +178,9 @@ class YtDlpGui(Tk):
         self.config_dir = self.config_root / "yt-dlp-gui"
         self.settings_path = self.config_dir / "settings.json"
 
-        self.output_queue: queue.Queue[str] = queue.Queue()
+        self.output_queue: queue.Queue = queue.Queue()
+        self._update_running = False
+        self._check_running = False
         self.latest_stable_version: str | None = None
         self.ytdlp_command = self._resolve_ytdlp_command()
 
@@ -278,12 +287,20 @@ class YtDlpGui(Tk):
     def _ensure_runtime_dir(self) -> None:
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
 
+
     def _resolve_ytdlp_command(self) -> str:
+        if USER_YTDLP.is_file() and os.access(USER_YTDLP, os.X_OK):
+            return str(USER_YTDLP)
+
+        system = Path("/usr/bin/yt-dlp")
+        if system.is_file() and os.access(system, os.X_OK):
+            return str(system)
+
         for candidate in YTDLP_CANDIDATES:
-            if candidate.exists() and os.access(candidate, os.X_OK):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
                 return str(candidate)
-        discovered = shutil.which("yt-dlp")
-        return discovered if discovered else "yt-dlp"
+
+        return shutil.which("yt-dlp") or "yt-dlp"
 
     def _is_writable_executable(self, command: str) -> bool:
         command_path = Path(command)
@@ -291,11 +308,9 @@ class YtDlpGui(Tk):
             return True
         return os.access(command_path, os.W_OK)
 
+
     def _bundled_target_path(self) -> Path:
-        for candidate in YTDLP_CANDIDATES:
-            if candidate.is_absolute() and candidate.exists():
-                return candidate
-        return YTDLP_CANDIDATES[0]
+        return USER_YTDLP
 
     def _fetch_release_tags(self) -> list[str]:
         tags: list[str] = []
@@ -354,26 +369,25 @@ class YtDlpGui(Tk):
         os.chmod(download_path, 0o755)
         return download_path
 
+
     def _apply_downloaded_binary(self, downloaded_binary: Path) -> None:
         target = self._bundled_target_path()
-        if self._is_writable_executable(str(target)):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(downloaded_binary, target)
-            os.chmod(target, 0o755)
-            return
+        target.parent.mkdir(parents=True, exist_ok=True)
 
-        pkexec = shutil.which("pkexec")
-        if not pkexec:
-            raise RuntimeError("Writing bundled yt-dlp requires elevated privileges (pkexec not found).")
+        with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            candidate = Path(directory) / "yt-dlp"
+            shutil.copyfile(downloaded_binary, candidate)
+            candidate.chmod(0o755)
 
-        result = subprocess.run(
-            [pkexec, "install", "-m", "755", str(downloaded_binary), str(target)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            stderr = (result.stderr or "").strip()
-            raise RuntimeError(stderr or "Failed to install selected yt-dlp version.")
+            subprocess.run(
+                [str(candidate), "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+            )
+
+            os.replace(candidate, target)
 
     def _install_github_version(self, tag: str) -> None:
         self.status_var.set(f"Downloading yt-dlp {tag}…")
@@ -385,12 +399,15 @@ class YtDlpGui(Tk):
             self._append_log(f"Installed GitHub release {tag} into bundled yt-dlp")
             self.status_var.set(f"Installed yt-dlp {tag}")
             self._load_current_version()
-            self._check_updates()
+            self._check_updates_thread()
         except Exception as err:
             self.status_var.set("Version install failed")
             messagebox.showerror("Install GitHub version failed", str(err))
 
     def _open_github_version_installer(self) -> None:
+        if self._update_running or self._check_running:
+            messagebox.showinfo("Please wait", "An update operation is already running.")
+            return
         self.status_var.set("Loading official GitHub release list…")
         try:
             tags = self._fetch_release_tags()
@@ -1522,6 +1539,10 @@ class YtDlpGui(Tk):
             except queue.Empty:
                 break
 
+            if isinstance(line, tuple):
+                self._handle_update_event(line)
+                continue
+
             if line == "__DONE__":
                 self.status_var.set("Command completed successfully")
                 self.progress_var.set(100)
@@ -1728,15 +1749,27 @@ class YtDlpGui(Tk):
         numbers = re.findall(r"\d+", version)
         return tuple(int(n) for n in numbers) if numbers else (0,)
 
+
     def _check_updates_thread(self) -> None:
-        threading.Thread(target=self._check_updates, daemon=True).start()
+        if self._check_running or self._update_running:
+            return
+
+        self._check_running = True
+        self.status_var.set("Checking latest stable release…")
+        threading.Thread(
+            target=self._check_updates,
+            daemon=True,
+        ).start()
+
 
     def _check_updates(self) -> None:
-        self.status_var.set("Checking latest stable release…")
         try:
             req = urllib.request.Request(
                 RELEASE_API_URL,
-                headers={"Accept": "application/vnd.github+json", "User-Agent": "yt-dlp-gui"},
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": "yt-dlp-gui",
+                },
             )
             with urllib.request.urlopen(req, timeout=10) as response:
                 payload = json.loads(response.read().decode("utf-8"))
@@ -1745,96 +1778,343 @@ class YtDlpGui(Tk):
             if not latest:
                 raise RuntimeError("Release API did not include tag_name")
 
-            self.latest_stable_version = latest
             current = self._installed_version()
+            self.output_queue.put(("check_result", latest, current))
 
-            if current and self._version_tuple(latest) > self._version_tuple(current):
-                self.latest_version_full_text = f"Latest stable release: {latest} (update available)"
-                self.status_var.set("New stable yt-dlp release detected")
-                self._append_log(f"Update available: installed={current}, latest={latest}")
-            elif current:
-                self.latest_version_full_text = f"Latest stable release: {latest} (up to date)"
-                self.status_var.set("yt-dlp is already up to date")
-                self._append_log(f"No update needed: installed={current}, latest={latest}")
-            else:
-                self.latest_version_full_text = f"Latest stable release: {latest}"
-                self.status_var.set("Could not detect local version")
-
-            self._apply_responsive_text()
-
-        except urllib.error.URLError as err:
-            self.status_var.set("Could not contact GitHub release API")
-            messagebox.showerror("Update check failed", f"Could not reach GitHub API.\n\n{err}")
         except Exception as err:
-            self.status_var.set("Update check failed")
-            messagebox.showerror("Update check failed", str(err))
+            self.output_queue.put(("check_error", str(err)))
 
     def _run_update_flow(self) -> None:
-        if not self.latest_stable_version:
-            self._check_updates_thread()
-            self._debug_log("Update started without cached latest version; check scheduled in background")
-
-        if not messagebox.askyesno(
-            "Update yt-dlp",
-            "This will update the bundled yt-dlp executable.\n\n"
-            "If elevated privileges are required, it will use pkexec when available.\n"
-            "If unavailable, it falls back to available system update methods.\n\n"
-            "Continue?",
-        ):
+        if self._update_running or self._check_running:
+            messagebox.showinfo("Please wait", "An update operation is already running.")
             return
 
-        threading.Thread(target=self._perform_update, daemon=True).start()
+        if self.process and self.process.poll() is None:
+            messagebox.showinfo("Please wait", "Finish the active download before updating.")
+            return
 
-    def _perform_update(self) -> None:
-        self.status_var.set("Running update command…")
+        dialog = Toplevel(self)
+        dialog.title("Update yt-dlp")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
 
-        pacman = shutil.which("pacman")
-        pkexec = shutil.which("pkexec")
-        bundled_self_update = [self.ytdlp_command, "-U"]
+        frame = ttk.Frame(dialog, style="App.TFrame", padding=16)
+        frame.pack(fill="both", expand=True)
 
-        commands: list[list[str]] = []
-        if self._is_writable_executable(self.ytdlp_command):
-            commands.append(bundled_self_update)
-        elif pkexec:
-            commands.append([pkexec, *bundled_self_update])
+        ttk.Label(
+            frame,
+            text="Choose which yt-dlp installation to update:",
+            style="App.TLabel",
+        ).pack(anchor="w", pady=(0, 10))
 
-        if pacman and pkexec:
-            commands.append([pkexec, pacman, "-S", "--needed", "--noconfirm", "yt-dlp"])
-        if pacman:
-            commands.append([pacman, "-S", "--needed", "--noconfirm", "yt-dlp"])
+        ttk.Label(
+            frame,
+            text=(
+                "Bundled: updates a private, user-owned yt-dlp copy.\n"
+                "System: runs a full Arch Linux upgrade including yt-dlp.\n"
+                "Both: performs both operations independently.\n\n"
+                "A system upgrade can update other installed packages too."
+            ),
+            style="App.TLabel",
+            justify="left",
+        ).pack(anchor="w", pady=(0, 14))
 
-        if bundled_self_update not in commands:
-            commands.append(bundled_self_update)
+        buttons = ttk.Frame(frame, style="App.TFrame")
+        buttons.pack(fill="x")
 
-        self._debug_log(f"Updater started. pacman={bool(pacman)} pkexec={bool(pkexec)}")
+        def launch(target: str) -> None:
+            if target in {"system", "both"}:
+                confirmed = messagebox.askyesno(
+                    "Confirm full system upgrade",
+                    "This will run a full Arch Linux system upgrade "
+                    "including yt-dlp.\n\n"
+                    "Other installed packages may also be upgraded. "
+                    "This is necessary to avoid an unsupported partial "
+                    "upgrade.\n\n"
+                    "Continue?",
+                    parent=dialog,
+                )
+                if not confirmed:
+                    return
 
-        last_error: Exception | None = None
-        for command in commands:
-            self._append_log(f"$ {' '.join(command)}")
-            self._debug_log(f"Trying update command: {' '.join(command)}")
+            dialog.destroy()
+            self._update_running = True
+            self.status_var.set("Preparing yt-dlp update…")
+            threading.Thread(
+                target=self._perform_update,
+                args=(target,),
+                daemon=True,
+            ).start()
+
+        ttk.Button(
+            buttons,
+            text="Bundled only",
+            command=lambda: launch("bundled"),
+        ).pack(fill="x", pady=2)
+
+        ttk.Button(
+            buttons,
+            text="System only",
+            command=lambda: launch("system"),
+        ).pack(fill="x", pady=2)
+
+        ttk.Button(
+            buttons,
+            text="Update both",
+            style="Accent.TButton",
+            command=lambda: launch("both"),
+        ).pack(fill="x", pady=2)
+
+        ttk.Button(
+            buttons,
+            text="Cancel",
+            command=dialog.destroy,
+        ).pack(fill="x", pady=(7, 0))
+
+
+    def _perform_update(self, target: str = "bundled") -> None:
+        results = []
+
+        operations = {
+            "bundled": [("Bundled yt-dlp", self._update_bundled)],
+            "system": [("System yt-dlp", self._update_system)],
+            "both": [
+                ("System yt-dlp", self._update_system),
+                ("Bundled yt-dlp", self._update_bundled),
+            ],
+        }
+
+        for label, operation in operations.get(target, []):
+            self.output_queue.put(("status", f"Updating {label}…"))
             try:
-                proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ.copy())
+                detail = operation()
+                results.append((label, True, detail))
+            except Exception as err:
+                results.append((label, False, str(err)))
+
+        if not results:
+            results.append(("Update", False, "Unknown update target."))
+
+        self.output_queue.put(("update_result", results))
+
+    def _update_bundled(self) -> str:
+        if os.geteuid() == 0:
+            raise RuntimeError("Run the GUI as your normal user.")
+
+        target = self._bundled_target_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        # Never modify the packaged executable or the existing
+        # private executable until the replacement is validated.
+        with tempfile.TemporaryDirectory(dir=target.parent) as directory:
+            candidate = Path(directory) / "yt-dlp"
+
+            seed = next(
+                (
+                    item for item in YTDLP_CANDIDATES
+                    if item.is_file() and os.access(item, os.X_OK)
+                ),
+                None,
+            )
+
+            if seed is None:
+                req = urllib.request.Request(
+                    RELEASE_API_URL,
+                    headers={"User-Agent": "yt-dlp-gui"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as response:
+                    tag = json.loads(response.read())["tag_name"]
+
+                seed = self._download_github_release_binary(tag)
+
+            shutil.copyfile(seed, candidate)
+            candidate.chmod(0o755)
+
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            env["PYTHONNOUSERSITE"] = "1"
+
+            with subprocess.Popen(
+                [str(candidate), "-U"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                env=env,
+            ) as proc:
                 if proc.stdout:
                     for line in proc.stdout:
-                        self.output_queue.put(line.rstrip("\n"))
-                code = proc.wait()
-                if code == 0:
-                    self.status_var.set("yt-dlp update completed")
-                    self._debug_log(f"Update command succeeded: {' '.join(command)}")
-                    self._load_current_version()
-                    self._check_updates()
-                    return
-                last_error = RuntimeError(f"Command exited with code {code}")
-                self._debug_log(f"Update command failed ({code}): {' '.join(command)}")
-            except Exception as err:
-                last_error = err
-                self._debug_log(f"Update command exception: {err}")
+                        self.output_queue.put(
+                            ("log", f"[Bundled] {line.rstrip()}")
+                        )
 
-        self.status_var.set("yt-dlp update failed")
-        error_text = str(last_error) if last_error else "Unknown error"
-        if self.stacktrace_dialogs_var.get() and last_error:
-            error_text = f"{error_text}\n\nSee debug log: {self.debug_log_path}\nCrash log: {self.crash_log_path}"
-        messagebox.showerror("Update failed", error_text)
+                code = proc.wait()
+
+            if code != 0:
+                raise RuntimeError(f"Bundled updater exited with code {code}")
+
+            version = subprocess.run(
+                [str(candidate), "--version"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=30,
+                env=env,
+            ).stdout.strip()
+
+            if not version:
+                raise RuntimeError("Could not verify bundled version.")
+
+            os.replace(candidate, target)
+
+        return f"Installed version: {version}\nLocation: {target}"
+
+    def _update_system(self) -> str:
+        pacman = Path("/usr/bin/pacman")
+        sudo = Path("/usr/bin/sudo")
+
+        if not pacman.is_file():
+            raise RuntimeError("System updating currently supports Arch Linux and derivatives.")
+
+        terminal = shutil.which("konsole")
+        terminal_args = ["--separate", "-e"]
+
+        if not terminal:
+            terminal = shutil.which("xterm")
+            terminal_args = ["-e"]
+
+        if not terminal:
+            raise RuntimeError(
+                "No supported terminal found. Run manually:\n"
+                "sudo pacman -Syu --needed yt-dlp"
+            )
+
+        command = [str(pacman), "-Syu", "--needed", "yt-dlp"]
+
+        if os.geteuid() != 0:
+            if not sudo.is_file():
+                raise RuntimeError("sudo was not found.")
+            command.insert(0, str(sudo))
+
+        self.output_queue.put(("log", "$ " + shlex.join(command)))
+
+        with tempfile.TemporaryDirectory(prefix="ytdlp-system-") as directory:
+            status = Path(directory) / "status"
+
+            # Record pacman's exit status independently of the
+            # terminal emulator's own exit status.
+            wrapper = (
+                'status="$1"; shift; '
+                '"$@"; rc=$?; '
+                'printf "%s\\n" "$rc" > "$status"; '
+                'printf "\\nCommand exited with status %s.\\n" "$rc"; '
+                'printf "Press Enter to close this terminal."; '
+                'read -r ignored; exit "$rc"'
+            )
+
+            env = os.environ.copy()
+            env.pop("PYTHONPATH", None)
+            env["PYTHONNOUSERSITE"] = "1"
+
+            subprocess.run(
+                [
+                    terminal, *terminal_args,
+                    "/bin/sh", "-c", wrapper,
+                    "yt-dlp-system-update", str(status),
+                    *command,
+                ],
+                check=False,
+                env=env,
+            )
+
+            if not status.is_file():
+                raise RuntimeError(
+                    "Terminal closed without reporting pacman's exit status."
+                )
+
+            code = int(status.read_text().strip())
+            if code != 0:
+                raise RuntimeError(f"Pacman exited with code {code}")
+
+        version = subprocess.run(
+            ["/usr/bin/yt-dlp", "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env=env,
+        ).stdout.strip()
+
+        return (
+            f"Pacman exited successfully.\n"
+            f"Current system version: {version}\n"
+            "The transaction may have been unnecessary or declined."
+        )
+
+    def _handle_update_event(self, event: tuple) -> None:
+        kind, *data = event
+
+        if kind == "status":
+            self.status_var.set(data[0])
+
+        elif kind == "log":
+            self._append_log(data[0])
+
+        elif kind == "check_error":
+            self._check_running = False
+            self.status_var.set("Update check failed")
+            messagebox.showerror("Update check failed", data[0])
+
+        elif kind == "check_result":
+            self._check_running = False
+            latest, current = data
+            self.latest_stable_version = latest
+
+            if not current:
+                suffix = ""
+                status = "Could not detect local version"
+            elif self._version_tuple(latest) > self._version_tuple(current):
+                suffix = " (update available)"
+                status = "New stable yt-dlp release detected"
+            else:
+                suffix = " (up to date)"
+                status = "yt-dlp is already up to date"
+
+            self.latest_version_full_text = (
+                f"Latest stable release: {latest}{suffix}"
+            )
+            self.status_var.set(status)
+            self._append_log(
+                f"Version check: installed={current}, latest={latest}"
+            )
+            self._apply_responsive_text()
+
+        elif kind == "update_result":
+            self._update_running = False
+            results = data[0]
+
+            self.ytdlp_command = self._resolve_ytdlp_command()
+            self._load_current_version()
+            self._update_command_preview()
+
+            failed = any(not ok for _, ok, _ in results)
+
+            report = "\n\n".join(
+                f"{label}: {'COMPLETED' if ok else 'FAILED'}\n{detail}"
+                for label, ok, detail in results
+            )
+
+            self._append_log(report)
+            self._debug_log(report)
+
+            if failed:
+                self.status_var.set("Update completed with errors")
+                messagebox.showerror("Update results", report)
+            else:
+                self.status_var.set("Update operations completed")
+                messagebox.showinfo("Update results", report)
+
+            self._check_updates_thread()
 
     def _show_about(self) -> None:
         messagebox.showinfo(
@@ -1897,6 +2177,9 @@ class YtDlpGui(Tk):
         )
 
     def _on_close(self) -> None:
+        if self._update_running:
+            messagebox.showinfo("Update running", "Wait for the update to finish before closing.")
+            return
         if self.process and self.process.poll() is None:
             self.process.terminate()
         self._stop_music()
